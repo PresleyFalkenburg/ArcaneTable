@@ -54,6 +54,7 @@ import sys
 import threading
 
 import Cards
+import ChangeDetect
 import VideoStream
 
 from pythonosc import udp_client
@@ -84,6 +85,21 @@ SWAP_DEBOUNCE_S    = 1.0   # identity change must hold for 1.0 s before swapping
 SWAP_GRACE_S       = 2.0     # after first commit, identity can still
                               # change for this long; afterwards FROZEN
                               # for the rest of the round.
+
+# ── Change detection (MOG2 + diff) ────────────────────────────────
+# See ChangeDetect.py for why the model is only fed trusted frames and
+# only allowed to learn between rounds.
+#
+# The two flags below let the change masks actually influence detection.
+# Both default OFF: run with the [V] debug view first, confirm the masks
+# look sane on YOUR table, then turn them on one at a time.
+CHANGE_LEARN_RATE   = 0.02   # MOG2 rate while the table is idle/empty
+CHANGE_AUTO_PLATE_N = 30     # trusted idle frames before auto-grabbing
+                             # the first empty-table plate
+CHANGE_FILTER_EDGES = False  # AND the Canny map with the change mask —
+                             # kills static table/felt/print edges
+CHANGE_GATE_MOTION  = False  # ignore classifications while the scene is
+                             # still moving (hand in frame)
 
 # Zoom panel (right side of window)
 PANEL_W     = 280
@@ -511,6 +527,9 @@ corners  = []
 H_warp   = None
 training = None     # type: TrainingState | None
 
+change     = ChangeDetect.ChangeMonitor(GAME_W, GAME_H)
+change_view = False   # [V] — swap the game view for the 2x2 diagnostic grid
+
 
 def on_mouse(event, x, y, flags, param):
     global corners
@@ -572,6 +591,9 @@ while cam_quit == 0:
     # feed back into the tracker.
     detection_active = (training is not None) or detection_enabled
 
+    # Hoisted out of the gate below: the change monitor needs it too.
+    stealth_active = (t_now - stealth_last_msg_ts) < 1.0
+
     if not detection_active:
         process_detection = False
         stealth_status    = "PAUSED"
@@ -581,13 +603,35 @@ while cam_quit == 0:
     else:
         # Decide whether this frame's classifications can be trusted to
         # update slot identities.  Stealth mode only trusts dark frames.
-        stealth_active = (t_now - stealth_last_msg_ts) < 1.0
         if stealth_active:
             process_detection = stealth_dark
             stealth_status    = "DARK" if stealth_dark else "bright(skip)"
         else:
             process_detection = True
             stealth_status    = "off"
+
+    # ── Change monitoring (MOG2 + diffs) ────────────────────────────
+    # Only feed frames that are comparable to the previous one.  Under
+    # stealth that means the dark dip only — otherwise the projector's
+    # own bright/dark cycle reads as the entire table changing.
+    #
+    # Learning is allowed ONLY while no round is in play.  Between
+    # rounds the table is empty or being cleared, which is exactly the
+    # background we want; once cards are down we freeze at 0.0 so MOG2
+    # cannot quietly absorb a card that is sitting still.
+    trust_frame = (not stealth_active) or stealth_dark
+    if trust_frame:
+        table_idle = not detection_enabled
+        change.update(game_view,
+                      CHANGE_LEARN_RATE if table_idle else 0.0)
+        # First plate of the session: after the model has seen enough
+        # idle frames, assume what it is looking at is the empty table.
+        if (not change.has_plate() and table_idle
+                and change.n_updates >= CHANGE_AUTO_PLATE_N):
+            change.capture_plate(game_view)
+            print("[CHANGE] auto-captured empty-table plate "
+                  f"after {change.n_updates} idle frames "
+                  "([B] to re-take)")
 
     cards      = []
     detections = []
@@ -600,6 +644,14 @@ while cam_quit == 0:
     # below has nothing to send.
     if detection_active:
         pre_proc = Cards.preprocess_image(game_view)
+
+        # Optional: throw away every edge that isn't inside something
+        # that changed.  Static table print, felt weave and projected
+        # decoration all vanish; only edges belonging to objects that
+        # arrived after the plate was taken survive.
+        if CHANGE_FILTER_EDGES and change.n_updates > 0:
+            pre_proc = cv2.bitwise_and(pre_proc, change.change_mask())
+
         cnts_sort, cnt_is_card = Cards.find_cards(pre_proc)
 
         if len(cnts_sort) != 0:
@@ -634,6 +686,14 @@ while cam_quit == 0:
             if cards:
                 cv2.drawContours(game_view, [c.contour for c in cards],
                                  -1, (255, 0, 0), 2)
+
+        # Optional: while the scene is still moving (a hand reaching
+        # in, a card being slid into place) keep tracking POSITIONS but
+        # discard this frame's identities.  det_id=None already means
+        # "position only" to update_slot, so nothing else has to change.
+        if (CHANGE_GATE_MOTION and training is None
+                and not change.is_settled()):
+            detections = [(None, cx, cy) for (_, cx, cy) in detections]
 
         # Match detections to slots
         claimed = set()
@@ -674,6 +734,16 @@ while cam_quit == 0:
                     (10, 52),
                     font, 0.55, (255, 220, 80), 1, cv2.LINE_AA)
 
+        cv2.putText(game_view,
+                    f"change  motion:{change.motion_frac*100:.2f}%  "
+                    f"{'settled' if change.is_settled() else 'MOVING'}   "
+                    f"plate:{'yes' if change.has_plate() else 'NO'}   "
+                    f"bg:{'learning' if not detection_enabled else 'frozen'}   "
+                    f"filter:{'on' if CHANGE_FILTER_EDGES else 'off'}  "
+                    f"gate:{'on' if CHANGE_GATE_MOTION else 'off'}",
+                    (10, 76),
+                    font, 0.5, (160, 220, 255), 1, cv2.LINE_AA)
+
         cv2.line(game_view, (0, GAME_H // 2), (GAME_W, GAME_H // 2),
                  (0, 255, 255), 1, cv2.LINE_AA)
         cv2.putText(game_view, "DEALER ZONE", (10, GAME_H // 2 - 8),
@@ -698,7 +768,8 @@ while cam_quit == 0:
                         font, 0.5, color, 1, cv2.LINE_AA)
 
         cv2.putText(game_view,
-                    "[T] train   [N] new round   [R] redefine corners   [Q] quit",
+                    "[T] train  [N] new round  [R] redefine corners  "
+                    "[V] change view  [B] set empty-table plate  [Q] quit",
                     (10, GAME_H - 12),
                     font, 0.5, (200, 200, 200), 1, cv2.LINE_AA)
 
@@ -721,10 +792,24 @@ while cam_quit == 0:
                         (GAME_W // 2 - 280, GAME_H // 2 + 28),
                         font, 0.55, (180, 180, 220), 1, cv2.LINE_AA)
 
-    # ── Compose: warped game view + zoom panel ──────────────────────
+    # ── Compose: main pane + zoom panel ─────────────────────────────
+    if change_view:
+        main_pane = change.debug_panel(
+            game_view, GAME_W, GAME_H,
+            status_lines=(
+                f"trusted frames:{change.n_updates}   "
+                f"bg:{'learning' if not detection_enabled else 'frozen (round in play)'}   "
+                f"stealth:{stealth_status}",
+                f"edge filter:{'ON' if CHANGE_FILTER_EDGES else 'off'}   "
+                f"motion gate:{'ON' if CHANGE_GATE_MOTION else 'off'}   "
+                f"[B] re-take plate   [V] back to game view",
+            ))
+    else:
+        main_pane = game_view
+
     panel  = build_zoom_panel(cards, frame_rate_calc,
                               len(facedown_flat) // 2, len(slots))
-    canvas = np.hstack([game_view, panel])
+    canvas = np.hstack([main_pane, panel])
     cv2.imshow(WINDOW_NAME, canvas)
 
     t2 = cv2.getTickCount()
@@ -775,12 +860,21 @@ while cam_quit == 0:
             clear_slots(osc_client)
             corners.clear()
             H_warp = None
+            # Every frame the monitor has stored is in the OLD game
+            # space — keeping them would diff two different rectangles.
+            change.reset()
             print("[CORNERS] redefine mode — click 4 corners again.")
         elif key == ord("n"):
             clear_slots(osc_client)
         elif key == ord("t"):
             training = TrainingState()
             print("[TRAIN] entered training mode.")
+        elif key == ord("v"):
+            change_view = not change_view
+            print(f"[CHANGE] {'change' if change_view else 'game'} view")
+        elif key == ord("b"):
+            change.capture_plate(game_view)
+            print("[CHANGE] empty-table plate captured from this frame.")
 
 cv2.destroyAllWindows()
 videostream.stop()
